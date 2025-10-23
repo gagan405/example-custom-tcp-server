@@ -93,7 +93,7 @@ mod tests {
         let stream = TcpStream::connect(addr).await.unwrap();
 
         let (mut read_half, mut write_half) = stream.into_split();
-        
+
         let reader_handle = tokio::spawn(async move {
             let mut responses = Vec::new();
             let mut buf = vec![0u8; 1024];
