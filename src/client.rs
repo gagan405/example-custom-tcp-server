@@ -1,17 +1,11 @@
 use tokio::net::TcpStream;
-use tokio::io::{AsyncWriteExt, AsyncBufReadExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{sleep, Duration};
 use std::io;
-use std::time::SystemTime;
+use crate::util::timestamp;
 
-fn timestamp() -> String {
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap();
-    format!("[{}.{:03}]", now.as_secs(), now.subsec_millis())
-}
-
-pub async fn send_commands(addr: &str, commands: Vec<(u32, Vec<u8>)>) -> io::Result<Vec<Vec<u8>>> {
-    let stream = match TcpStream::connect(addr).await {
+pub async fn run(addr: &str) -> io::Result<()> {
+    let mut stream = match TcpStream::connect(addr).await {
         Ok(s) => {
             println!("{} Connected to {}", timestamp(), addr);
             s
@@ -22,110 +16,71 @@ pub async fn send_commands(addr: &str, commands: Vec<(u32, Vec<u8>)>) -> io::Res
         }
     };
 
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = tokio::io::BufReader::new(reader);
-    let expected_replies = commands.len();
+    // Send delay
+    let delay = 2u32;
+    stream.write_all(&delay.to_be_bytes()).await?;
+    stream.flush().await?;
+    println!("{} Sent delay: {}s", timestamp(), delay);
 
-    // Send all commands
-    for (delay, payload) in &commands {
-        let mut buf = Vec::with_capacity(4 + payload.len() + 1);
-        buf.extend_from_slice(&delay.to_be_bytes());
-        buf.extend_from_slice(payload);
-        buf.push(b'\n'); // Add newline delimiter
-
-        writer.write_all(&buf).await?;
-        writer.flush().await?;
-        println!("{} Sent payload {:?} with delay {}s", timestamp(), String::from_utf8_lossy(payload), delay);
-    }
-
-    // Read replies
-    let mut replies = Vec::new();
-
-    while replies.len() < expected_replies {
-        let mut line = Vec::new();
-        match reader.read_until(b'\n', &mut line).await {
-            Ok(0) => {
-                println!("{} Server closed connection", timestamp());
-                break;
-            }
-            Ok(_) => {
-                // Remove trailing newline
-                if line.last() == Some(&b'\n') {
-                    line.pop();
+    // Spawn a task to read responses
+    let (mut read_half, mut write_half) = stream.into_split();
+    let reader_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match read_half.read(&mut buf).await {
+                Ok(0) => {
+                    println!("{} Server closed connection", timestamp());
+                    break;
                 }
-                println!("{} Server replied: {:?}", timestamp(), String::from_utf8_lossy(&line));
-                replies.push(line);
-            }
-            Err(e) => {
-                eprintln!("{} Read error: {}", timestamp(), e);
-                break;
+                Ok(n) => {
+                    println!("{} Received: {:?}", timestamp(), String::from_utf8_lossy(&buf[..n]));
+                }
+                Err(e) => {
+                    eprintln!("{} Read error: {}", timestamp(), e);
+                    break;
+                }
             }
         }
-    }
+    });
 
-    println!("{} Received {}/{} replies. Closing connection.", timestamp(), replies.len(), expected_replies);
-    Ok(replies)
-}
+    // Send data in chunks with delays
+    println!("{} Sending 'Hello' immediately...", timestamp());
+    write_half.write_all(b"Hello").await?;
+    write_half.flush().await?;
 
-pub async fn run(addr: &str) -> io::Result<()> {
-    let commands = vec![
-        (3u32, b"Hello".to_vec()),
-        (5u32, b"World".to_vec()),
-        (2u32, b"Rust".to_vec()),
-    ];
+    println!("{} Waiting 3 seconds before sending ' World'...", timestamp());
+    sleep(Duration::from_secs(3)).await;
 
-    send_commands(addr, commands).await?;
+    println!("{} Sending ' World'...", timestamp());
+    write_half.write_all(b" World").await?;
+    write_half.flush().await?;
+
+    println!("{} Waiting 1 second before sending '!'...", timestamp());
+    sleep(Duration::from_secs(1)).await;
+
+    println!("{} Sending '!'...", timestamp());
+    write_half.write_all(b"!").await?;
+    write_half.flush().await?;
+
+    // Wait a bit for final responses
+    sleep(Duration::from_secs(1)).await;
+
+    // Close connection
+    drop(write_half);
+    reader_task.await.ok();
+
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
     use super::*;
     use crate::server;
-    use tokio::time::{sleep, Duration};
 
     #[tokio::test]
-    async fn test_server_client_integration() {
-        let addr = "127.0.0.1:3001";
-
-        // Start server in background
-        let server_handle = tokio::spawn(async move {
-            server::run(addr).await.unwrap();
-        });
-
-        // Give server time to start
-        sleep(Duration::from_millis(100)).await;
-
-        // Send commands
-        let commands = vec![
-            (3u32, b"Foo".to_vec()),
-            (5u32, b"Bar".to_vec()),
-            (2u32, b"Baz".to_vec()),
-        ];
-
-        let replies = send_commands(addr, commands.clone()).await.unwrap();
-
-        assert_eq!(replies.len(), 3, "Should receive 3 replies");
-
-        let expected_payloads: Vec<Vec<u8>> = commands.iter().map(|(_, p)| p.clone()).collect();
-
-        for expected in &expected_payloads {
-            assert!(
-                replies.contains(expected),
-                "Reply {:?} should be present",
-                String::from_utf8_lossy(expected)
-            );
-        }
-
-        println!("Test passed! All replies received.");
-
-        // Clean up
-        server_handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_parallel_processing() {
-        let addr = "127.0.0.1:3002";
+    async fn test_streaming_behavior() {
+        let addr = "127.0.0.1:3004";
 
         let server_handle = tokio::spawn(async move {
             server::run(addr).await.unwrap();
@@ -135,49 +90,51 @@ mod tests {
 
         let start = SystemTime::now();
 
-        // Send messages with different delays: 5s, 2s, 3s
-        let commands = vec![
-            (5u32, b"Slow".to_vec()),
-            (2u32, b"Fast".to_vec()),
-            (3u32, b"Medium".to_vec()),
-        ];
+        let mut stream = TcpStream::connect(addr).await.unwrap();
 
-        let replies = send_commands(addr, commands).await.unwrap();
+        // Send 1 second delay
+        stream.write_all(&1u32.to_be_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        println!("{} Sent 1s delay", timestamp());
 
-        let elapsed = start.elapsed().unwrap().as_secs();
+        let (mut read_half, mut write_half) = stream.into_split();
 
-        assert_eq!(replies.len(), 3);
+        // Send "Hello" immediately
+        write_half.write_all(b"Hello").await.unwrap();
+        write_half.flush().await.unwrap();
+        println!("{} Sent 'Hello' at t={:.1}s", timestamp(), start.elapsed().unwrap().as_secs_f64());
 
-        // If processed in parallel, total time should be ~5s (max delay)
-        // If sequential, it would be 5+2+3=10s
-        assert!(
-            elapsed <= 6,
-            "Parallel processing should take ~5s, took {}s",
-            elapsed
-        );
+        // Wait 2 seconds, then send " World"
+        sleep(Duration::from_secs(2)).await;
+        write_half.write_all(b" World").await.unwrap();
+        write_half.flush().await.unwrap();
+        println!("{} Sent ' World' at t={:.1}s", timestamp(), start.elapsed().unwrap().as_secs_f64());
 
-        server_handle.abort();
-    }
+        // Read first response (should be "Hello" at ~1s)
+        let mut buf = vec![0u8; 1024];
+        let n = read_half.read(&mut buf).await.unwrap();
+        let first_response_time = start.elapsed().unwrap().as_secs_f64();
+        let first_response = String::from_utf8_lossy(&buf[..n]).to_string();
 
-    #[tokio::test]
-    async fn test_malformed_data_handling() {
-        let addr = "127.0.0.1:3003";
+        println!("{} First response '{}' at t={:.1}s", timestamp(), first_response, first_response_time);
 
-        // Start server
-        let server_handle = tokio::spawn(async move {
-            server::run(addr).await.unwrap();
-        });
+        // First response should be "Hello" and arrive around 1s
+        assert_eq!(first_response, "Hello");
+        assert!(first_response_time >= 0.9 && first_response_time <= 1.5,
+                "First response should arrive ~1s, got {:.1}s", first_response_time);
 
-        sleep(Duration::from_millis(100)).await;
+        // Read second response (should be " World" immediately at ~2s)
+        let n = read_half.read(&mut buf).await.unwrap();
+        let second_response_time = start.elapsed().unwrap().as_secs_f64();
+        let second_response = String::from_utf8_lossy(&buf[..n]).to_string();
 
-        // Send valid command followed by connection close
-        let commands = vec![
-            (1u32, b"Valid".to_vec()),
-        ];
+        println!("{} Second response '{}' at t={:.1}s", timestamp(), second_response, second_response_time);
 
-        let replies = send_commands(addr, commands).await.unwrap();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0], b"Valid");
+        assert_eq!(second_response, " World");
+        assert!(second_response_time >= 1.9 && second_response_time <= 2.5,
+                "Second response should arrive ~2s, got {:.1}s", second_response_time);
+
+        println!("Streaming test passed!");
 
         server_handle.abort();
     }
